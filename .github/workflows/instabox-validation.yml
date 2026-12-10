@@ -19,9 +19,9 @@ jobs:
       - name: Submit and watch the exact main commit
         shell: bash
         env:
-          BUILD_SHA: $${ github.sha }}
-          INSTABOX_CI_URL: $${ secrets.INSTABOX_CI_URL }}
-          INSTABOX_CI_TOKEN: $${ secrets.INSTABOX_CI_TOKEN }}
+          BUILD_SHA: ${{ github.sha }}
+          INSTABOX_CI_URL: ${{ secrets.INSTABOX_CI_URL }}
+          INSTABOX_CI_TOKEN: ${{ secrets.INSTABOX_CI_TOKEN }}
         run: |
           set -euo pipefail
           [[ $BUILD_SHA =~ ^[a-f0-9]{40}$ ]] || { echo 'Invalid GitHub commit SHA.'; exit 1; }
