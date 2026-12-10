@@ -1,0 +1,65 @@
+name: Validate Trick-it on InstaBox (manual)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: instabox-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'ygrip/trick-it' && github.ref == 'refs/heads/main' && vars.INSTABOX_CI_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: instabox-ci
+    steps:
+      - name: Submit and watch the exact main commit
+        shell: bash
+        env:
+          BUILD_SHA: $${ github.sha }}
+          INSTABOX_CI_URL: $${ secrets.INSTABOX_CI_URL }}
+          INSTABOX_CI_TOKEN: $${ secrets.INSTABOX_CI_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ $BUILD_SHA =~ ^[a-f0-9]{40}$ ]] || { echo 'Invalid GitHub commit SHA.'; exit 1; }
+          [[ $INSTABOX_CI_URL =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ && $INSTABOX_CI_TOKEN =~ ^[A-Za-z0-9._~+/=-]+$ ]] || {
+            echo 'Configure the HTTPS InstaBox origin and a dedicated bearer token.'; exit 1;
+          }
+          endpoint="${INSTABOX_CI_URL%/}/v1/builds"
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          auth=(-H "Authorization: Bearer $INSTABOX_CI_TOKEN" -H "X-Instabox-CI-Token: $INSTABOX_CI_TOKEN")
+          # Do not retry POST (including on ambiguous results) or follow redirects.
+          code="$(curl --silent --proto '=https' --connect-timeout 10 --max-time 60 \
+            -o "$tmp" -w '%{http_code}' "${auth[@]}" -H 'Content-Type: application/json' \
+            --data "$(jq -cn --arg sha "$BUILD_SHA" '{sha:$sha}')" "$endpoint")" || {
+            echo 'Could not confirm the submission. Check the service before retrying.'; exit 1;
+          }
+          [[ $code == 202 ]] || { echo "InstaBox did not accept the build (HTTP $code)."; exit 1; }
+          id="$(jq -er '.id | strings | select(length == 32 and test("^[a-f0-9]{32}$"))' "$tmp")" || {
+            echo 'Invalid InstaBox build ID.'; exit 1;
+          }
+
+          for ((attempt=0; attempt<120 && SECONDS < 1980; attempt++)); do
+            code="$(curl --silent --proto '=https' --connect-timeout 5 --max-time 10 \
+              -o "$tmp" -w '%{http_code}' "${auth[@]}" "$endpoint/$id")" || code=000
+            case "$code" in
+              000|429|500|502|503|504) sleep 15; continue ;;
+              200) ;;
+              *) echo "Cannot read InstaBox build status (HTTP $code)."; exit 1 ;;
+            esac
+            case "$(jq -er --arg sha "$BUILD_SHA" 'select(.sha == $sha) | .status' "$tmp")" in
+              queued|running) sleep 15 ;;
+              passed)
+                jq -e '.exit_code == 0' "$tmp" >/dev/null || { echo 'Inconsistent success response.'; exit 1; }
+                echo "InstaBox validated $BUILD_SHA without deploying."
+                exit 0 ;;
+              failed) echo "InstaBox validation failed for $BUILD_SHA. Check the private service logs."; exit 1 ;;
+              *) echo 'Invalid status or mismatched commit from InstaBox.'; exit 1 ;;
+            esac
+          done
+          echo 'Timed out waiting for InstaBox validation. Check the private service before retrying.'
+          exit 1
