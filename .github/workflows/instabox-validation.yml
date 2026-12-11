@@ -32,6 +32,38 @@ jobs:
           tmp="$(mktemp)"
           trap 'rm -f "$tmp"' EXIT
           auth=(-H "Authorization: Bearer $INSTABOX_CI_TOKEN" -H "X-Instabox-CI-Token: $INSTABOX_CI_TOKEN")
+          # A readiness GET can wake the VM safely; never use the build POST to wake it.
+          wake_start=$SECONDS
+          wake_deadline=$((SECONDS + 180))
+          while :; do
+            remaining=$((wake_deadline - SECONDS))
+            if (( remaining <= 0 )); then
+              echo 'InstaBox readiness timed out; no build was submitted.' >&2
+              exit 1
+            fi
+            (( remaining <= 15 )) || remaining=15
+            code=$(curl --disable --silent --proto '=https' --connect-timeout 5 --max-time "$remaining" \
+              --max-filesize 65536 "${auth[@]}" \
+              --output "$tmp" --write-out '%{http_code}' "${INSTABOX_CI_URL%/}/readyz") || code=000
+            case "$code" in
+              200)
+                jq -e '.ready == true' "$tmp" >/dev/null || {
+                  echo 'Invalid InstaBox readiness response; no build was submitted.' >&2
+                  exit 1
+                }
+                echo "InstaBox service ready after $((SECONDS - wake_start)) seconds."
+                break ;;
+              000|408|429|500|502|503|504)
+                remaining=$((wake_deadline - SECONDS))
+                if (( remaining > 5 )); then sleep 5
+                elif (( remaining > 0 )); then sleep "$remaining"
+                fi ;;
+              *)
+                echo "InstaBox readiness returned HTTP $code; no build was submitted." >&2
+                exit 1 ;;
+            esac
+          done
+
           # Do not retry POST (including on ambiguous results) or follow redirects.
           code="$(curl --silent --proto '=https' --connect-timeout 10 --max-time 60 \
             -o "$tmp" -w '%{http_code}' "${auth[@]}" -H 'Content-Type: application/json' \
@@ -43,7 +75,8 @@ jobs:
             echo 'Invalid InstaBox build ID.'; exit 1;
           }
 
-          for ((attempt=0; attempt<120 && SECONDS < 1980; attempt++)); do
+          deadline=$((SECONDS + 1800))
+          for ((attempt=0; attempt<120 && SECONDS < deadline; attempt++)); do
             code="$(curl --silent --proto '=https' --connect-timeout 5 --max-time 10 \
               -o "$tmp" -w '%{http_code}' "${auth[@]}" "$endpoint/$id")" || code=000
             case "$code" in
